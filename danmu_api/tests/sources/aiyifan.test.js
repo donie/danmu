@@ -82,6 +82,34 @@ test('aiyifan App chain keeps years and accepts legacy segment links', async t =
   });
 });
 
+test('aiyifan 年份补全与网页搜索日志使用源标签', async t => {
+  const captured = [];
+  const original = { info: console.info, warn: console.warn };
+  const originalLevel = Globals.envs.logLevel;
+  for (const level of ['info', 'warn']) console[level] = (...args) => { captured.push(args.join(' ')); };
+  Globals.envs.logLevel = 'info';
+  t.after(() => {
+    for (const level of ['info', 'warn']) console[level] = original[level];
+    Globals.envs.logLevel = originalLevel;
+  });
+
+  const provider = new AiyifanAppSigningProvider();
+  provider.signedWebGetJson = async () => ({ data: { data: { info: [] } } });
+  await provider.lookupYears('标签测试');
+  assert.deepEqual(captured, ['[Aiyifan] 年份查询命中 0 条: 标签测试']);
+
+  // 省略 logPrefix 的网页搜索调用同样落到源标签
+  captured.length = 0;
+  const bare = new AiyifanAppSigningProvider();
+  bare.getSigningConfig = async () => ({ publicKey: 'test-public', privateKey: 'test-private' });
+  await withMockFetch(
+    async (url) => mockJsonResponse({ ret: 500, msg: '签名错误' }, url),
+    async () => { await assert.rejects(() => bare.signedWebGetJson(bare.webSearchApi, { tags: 'x' })); }
+  );
+  const webFailureTags = captured.filter(line => line.includes('网页搜索失败')).map(line => line.split(' ')[0]);
+  assert.deepEqual(webFailureTags, ['[Aiyifan]']);
+});
+
 test('aiyifan 配置、搜索、选集、详情、弹幕及年份请求复用统一代理入口', async t => {
   const original = Globals.envs;
   Globals.envs = { proxyUrl: 'http://127.0.0.1:7890,@https://universal.example,aiyifan@https://proxy.example/aiyifan' };
@@ -135,4 +163,37 @@ test('aiyifan 带用户名密码的 HTTP/HTTPS 代理仍走本地中转', t => {
         `http://127.0.0.1:5321/proxy?url=${encodeURIComponent(target)}`);
     }
   }
+});
+
+test('aiyifan web 弹幕解析兼容真实 data.data.info envelope', async () => {
+  const source = new AiyifanSource();
+  const calls = [];
+  source.signingProvider.signedWebGetJson = async (api, params) => {
+    calls.push({ api, params });
+    if (api.endsWith('v3/video/play')) {
+      return { data: { ret: 200, data: { code: 0, info: [{ uniqueKey: '35448_877900' }] } } };
+    }
+    return {
+      data: {
+        ret: 200,
+        data: {
+          code: 0,
+          info: [{ guid: 'g1', contxt: '网页弹幕', color: '#ffffff', second: 12.5, position: 1 }],
+        },
+      },
+    };
+  };
+  const list = await source.fetchWebBarrage('episode', 'video');
+  assert.equal(list.length, 1);
+  assert.equal(list[0].contxt, '网页弹幕');
+  assert.equal(calls[0].params.id, 'episode');
+  assert.equal(calls[1].params.uniqueKey, '35448_877900');
+
+  const unwrapped = new AiyifanSource();
+  unwrapped.signingProvider.signedWebGetJson = async (api) => (api.endsWith('v3/video/play')
+    ? { data: { info: [{ uniqueKey: '1_2' }] } }
+    : { data: { info: [{ guid: 'g2', contxt: '旧形态', color: '#ffffff', second: 2, position: 0 }] } });
+  const legacy = await unwrapped.fetchWebBarrage('episode', 'video');
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].contxt, '旧形态');
 });
